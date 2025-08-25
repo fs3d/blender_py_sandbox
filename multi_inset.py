@@ -217,7 +217,8 @@ class MI_OT_MultiInsetInteractive(Operator):
     snap_step: FloatProperty(default=0.001, min=0.000001, max=0.1)
 
     _draw_handle = None
-    _applied_ops = 0
+    _bm_orig = None
+    _obj = None
     _confirmed_upto = -1
     _active_idx = 0
     _mx0 = 0
@@ -234,26 +235,41 @@ class MI_OT_MultiInsetInteractive(Operator):
         return obj and obj.type == 'MESH'
 
     def _undo_preview(self):
-        for _ in range(self._applied_ops):
-            try:
-                bpy.ops.ed.undo()
-            except RuntimeError:
-                break
-        self._applied_ops = 0
+        if not self._bm_orig:
+            return
+        bm = self._bm_orig.copy()
+        bm.to_mesh(self._obj.data)
+        bmesh.update_edit_mesh(self._obj.data)
+        bm.free()
 
-    def _apply_step(self, step, thickness, depth):
-        result = bpy.ops.mesh.inset(
-            thickness=thickness,
-            depth=depth,
-            use_outset=step.outset,
-            use_select_inset=True,
-            use_individual=step.individual,
-            use_even_offset=step.even,
-            release_confirm=False,
-        )
-        if 'CANCELLED' in result:
+    def _apply_step(self, bm, step, thickness, depth):
+        faces = [f for f in bm.faces if f.select]
+        if not faces:
             raise RuntimeError("Inset cancelled (likely no face selection).")
-        self._applied_ops += 1
+        if step.individual:
+            res = bmesh.ops.inset_individual(
+                bm,
+                faces=faces,
+                thickness=thickness,
+                depth=depth,
+                use_even_offset=step.even,
+            )
+            new_faces = res.get('faces', [])
+        else:
+            res = bmesh.ops.inset_region(
+                bm,
+                faces=faces,
+                thickness=thickness,
+                depth=depth,
+                use_outset=step.outset,
+                use_even_offset=step.even,
+            )
+            new_faces = res.get('faces', res.get('geom', []))
+        new_faces = [f for f in new_faces if isinstance(f, bmesh.types.BMFace)]
+        for f in bm.faces:
+            f.select = False
+        for f in new_faces:
+            f.select = True
 
     def _rebuild_preview(self, context):
         scn = context.scene
@@ -267,22 +283,27 @@ class MI_OT_MultiInsetInteractive(Operator):
             self._hdr = "Active step out of range."
             return
 
-        self._undo_preview()
         _ensure_edit_face_mode(context)
 
-        # If we haven't confirmed anything yet, we depend on the user's selection.
-        if self._confirmed_upto == -1 and _selected_face_count(context) == 0:
+        # Build preview from original BMesh
+        bm = self._bm_orig.copy()
+        if self._confirmed_upto == -1 and not any(f.select for f in bm.faces):
             self._hdr = "Select at least one face to start."
+            bm.free()
             return
 
         # Reapply confirmed steps
         for i in range(self._confirmed_upto + 1):
             s = steps[i]
-            self._apply_step(s, s.thickness, s.depth)
+            self._apply_step(bm, s, s.thickness, s.depth)
 
         # Apply current preview step
         s = steps[self._active_idx]
-        self._apply_step(s, self._cur_t, self._cur_d)
+        self._apply_step(bm, s, self._cur_t, self._cur_d)
+
+        bm.to_mesh(self._obj.data)
+        bmesh.update_edit_mesh(self._obj.data)
+        bm.free()
 
         self._hdr = (
             f"Multi Inset (Interactive)  |  Step {self._active_idx + 1}/{len(steps)}  "
@@ -322,6 +343,9 @@ class MI_OT_MultiInsetInteractive(Operator):
             s.depth = 0.0
             s.even = True
 
+        self._obj = context.active_object
+        self._bm_orig = bmesh.from_edit_mesh(self._obj.data).copy()
+
         self._active_idx = 0
         self._confirmed_upto = -1
         self._mx0, self._my0 = event.mouse_x, event.mouse_y
@@ -331,7 +355,6 @@ class MI_OT_MultiInsetInteractive(Operator):
         self._base_d = step0.depth
         self._cur_t = self._base_t
         self._cur_d = self._base_d
-        self._applied_ops = 0
         self._hdr = "Starting…"
 
         self._rebuild_preview(context)
@@ -409,6 +432,10 @@ class MI_OT_MultiInsetInteractive(Operator):
         if self._draw_handle:
             bpy.types.SpaceView3D.draw_handler_remove(self._draw_handle, 'WINDOW')
             self._draw_handle = None
+        if self._bm_orig:
+            self._bm_orig.free()
+            self._bm_orig = None
+        self._obj = None
 
     def cancel(self, context):
         self._undo_preview()
